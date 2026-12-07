@@ -15,6 +15,7 @@ import logging
 import math
 import os
 import re
+import socket
 import threading
 import uuid
 import hashlib
@@ -126,9 +127,29 @@ MIN_SECONDS = 0.2
 MAX_SECONDS = 30.0
 PROMPT_GUIDES_DIR = os.path.join(os.path.dirname(__file__), "prompt_guides")
 PROMPT_GUIDE_MANIFEST = os.path.join(PROMPT_GUIDES_DIR, "manifest.json")
-PROMPT_OPTIMIZER_TIMEOUT_SECONDS = 600
+
+
+def _optimizer_env_seconds(name: str, default: float) -> float:
+    """Read a timeout override so a slow or distant endpoint needs no code edit."""
+    raw = str(os.environ.get(name, "")).strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+# Per-read socket timeout for a streaming completion.  A whole generation may
+# take far longer than this; it only bounds one stalled read.
+PROMPT_OPTIMIZER_TIMEOUT_SECONDS = _optimizer_env_seconds("FEIHOU_EASY_H3_API_TIMEOUT", 600)
 PROMPT_OPTIMIZER_MAX_OUTPUT_TOKENS = 50000
-PROMPT_OPTIMIZER_MODEL_LIST_TIMEOUT_SECONDS = 20
+PROMPT_OPTIMIZER_MODEL_LIST_TIMEOUT_SECONDS = _optimizer_env_seconds("FEIHOU_EASY_H3_MODEL_LIST_TIMEOUT", 20)
+# A LAN host that is switched off silently drops the TCP handshake, and urllib
+# applies its timeout to connect as well, so without a short probe a dead
+# endpoint stalls the request for the whole read timeout.
+PROMPT_OPTIMIZER_CONNECT_TIMEOUT_SECONDS = _optimizer_env_seconds("FEIHOU_EASY_H3_API_CONNECT_TIMEOUT", 10)
 PROMPT_OPTIMIZER_JPEG_QUALITY = 85
 PROMPT_OPTIMIZER_VIDEO_SAMPLE_COUNT = 3
 PROMPT_OPTIMIZER_CONFIG_VERSION = 7
@@ -471,17 +492,43 @@ def _legacy_prompt_optimizer_config_path() -> str:
     return os.path.join(os.path.dirname(os.path.realpath(__file__)), "prompt_optimizer.json")
 
 
+def _is_lan_api_host(host: str) -> bool:
+    """True for a private-network address typed as an IP, never a DNS alias.
+
+    LAN LLM servers (llama.cpp, LM Studio, vLLM) usually expose plain HTTP on a
+    private address.  Matching the literal address keeps a public host name from
+    reaching them by accident.
+    """
+    try:
+        address = ipaddress.ip_address(str(host or "").strip().strip("[]"))
+    except ValueError:
+        return False
+    if address.version != 4:
+        return False
+    return any(
+        address in ipaddress.ip_network(network)
+        for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8")
+    )
+
+
+def _is_loopback_api_host(host: str) -> bool:
+    return host in {"localhost", "::1", "[::1]"}
+
+
 def _validate_optimizer_base_url(api_url: str, api_format: str = "openai") -> str:
     """Validate an outbound prompt-API URL before any request is created.
 
-    Custom API hosts are accepted directly. External APIs still require HTTPS;
-    local Ollama keeps its normal localhost-only HTTP handling.
+    Custom API hosts are accepted directly.  Public endpoints still require
+    HTTPS; a plain-HTTP address is allowed only for the loopback host or a
+    literal private LAN address, which is how local model servers are normally
+    exposed.  A LAN address typed without a scheme defaults to http rather than
+    https, because these servers rarely serve TLS.
     """
-    base = str(api_url or "").strip().rstrip("/")
-    if not base:
+    raw = str(api_url or "").strip().rstrip("/")
+    if not raw:
         raise ValueError("Prompt optimization API URL is required")
-    if not re.match(r"^https?://", base, flags=re.I):
-        base = "https://" + base
+    explicit_scheme = bool(re.match(r"^https?://", raw, flags=re.I))
+    base = raw if explicit_scheme else "https://" + raw
     try:
         parsed = urllib.parse.urlsplit(base)
     except ValueError as exc:
@@ -491,15 +538,28 @@ def _validate_optimizer_base_url(api_url: str, api_format: str = "openai") -> st
     if not host or parsed.username or parsed.password or parsed.fragment:
         raise ValueError("Prompt optimization API URL is invalid")
 
+    local = _is_loopback_api_host(host) or _is_lan_api_host(host)
+    if local and not explicit_scheme:
+        scheme = "http"
+        base = "http://" + raw
+        parsed = urllib.parse.urlsplit(base)
+        host = (parsed.hostname or "").rstrip(".").lower()
+
     normalized_format = str(api_format or "openai").strip().lower()
     if normalized_format == "ollama":
-        if scheme not in {"http", "https"} or host not in {"localhost", "127.0.0.1", "::1"}:
-            raise ValueError("Ollama requires localhost, 127.0.0.1, or ::1")
+        if scheme not in {"http", "https"}:
+            raise ValueError("Ollama requires an http or https endpoint")
+        if not local:
+            raise ValueError("Ollama requires localhost, 127.0.0.1, ::1, or a private LAN address")
         return base
 
-    if scheme != "https":
-        raise ValueError("External prompt optimization APIs must use HTTPS")
+    if scheme != "https" and not local:
+        raise ValueError(
+            "External prompt optimization APIs must use HTTPS; a plain-HTTP endpoint "
+            "is accepted only for localhost or a private LAN address such as 192.168.0.20"
+        )
     return base
+
 
 def _safe_config_id(value: Any, prefix: str) -> str:
     token = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(value or "").strip()).strip("_").lower()
@@ -863,7 +923,10 @@ def _normalize_optimizer_base_url(api_url: str) -> str:
     if not base:
         raise ValueError("Prompt optimization API URL is required")
     if not re.match(r"^https?://", base, flags=re.I):
-        base = "https://" + base
+        bare_host = base.split("/", 1)[0].rsplit(":", 1)[0].lower()
+        # A local model server is normally plain HTTP; a public host is not.
+        prefix = "http://" if (_is_loopback_api_host(bare_host) or _is_lan_api_host(bare_host)) else "https://"
+        base = prefix + base
     return base.rstrip("/")
 
 
@@ -989,6 +1052,63 @@ def _optimizer_model_list_url(api_url: str, api_format: str) -> str:
     return base + "/models"
 
 
+def _optimizer_endpoint_host_port(url: str) -> tuple[str, int] | None:
+    """Return the TCP host/port a prompt-API URL will contact, if it has one."""
+    try:
+        parsed = urllib.parse.urlsplit(str(url or "").strip())
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            return None
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError:
+        return None
+    return str(parsed.hostname), int(port)
+
+
+def _optimizer_uses_proxy(url: str) -> bool:
+    """True when urllib would reach this URL through a proxy, not directly."""
+    try:
+        proxies = urllib.request.getproxies()
+        scheme = urllib.parse.urlsplit(str(url or "")).scheme.lower()
+        if scheme not in proxies and "all" not in proxies:
+            return False
+        return not urllib.request.proxy_bypass(str(urllib.parse.urlsplit(str(url or "")).hostname or ""))
+    except Exception:
+        return False
+
+
+def _optimizer_probe_endpoint(url: str, timeout: float) -> None:
+    """Fail fast when the configured API endpoint cannot be reached.
+
+    A LAN host that is powered off or blocked by a firewall drops the TCP
+    handshake instead of refusing it.  ``urllib`` applies its timeout to the
+    connect as well, so the request would otherwise sit there for the whole read
+    timeout (ten minutes by default) and look like a hang.  Probing first turns
+    that into an immediate, explicit error naming the endpoint.
+
+    A proxy is never probed directly: only urllib knows how to reach through it.
+    """
+    if _optimizer_uses_proxy(url):
+        return
+    target = _optimizer_endpoint_host_port(url)
+    if target is None:
+        return
+    host, port = target
+    endpoint = f"{host}:{port}"
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return
+    except TimeoutError as exc:
+        raise RuntimeError(
+            f"Prompt optimization API at {endpoint} did not answer within {timeout:g} s. "
+            f"The endpoint is unreachable: check that the server is running, that the IP "
+            f"and port are correct, and that no firewall drops traffic to it."
+        ) from exc
+    except OSError as exc:
+        raise RuntimeError(
+            f"Prompt optimization API at {endpoint} is unreachable: {exc}"
+        ) from exc
+
+
 def _optimizer_available_models(provider: Mapping[str, Any]) -> list[str]:
     provider_id = str(provider.get("id") or "").strip().lower()
     if provider_id == "zhipu":
@@ -1006,6 +1126,7 @@ def _optimizer_available_models(provider: Mapping[str, Any]) -> list[str]:
     if api_format != "ollama" and api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     request = urllib.request.Request(url, headers=headers, method="GET")
+    _optimizer_probe_endpoint(url, PROMPT_OPTIMIZER_CONNECT_TIMEOUT_SECONDS)
     try:
         with urllib.request.urlopen(request, timeout=PROMPT_OPTIMIZER_MODEL_LIST_TIMEOUT_SECONDS) as response:
             data = json.loads(response.read().decode("utf-8"))
@@ -1019,7 +1140,10 @@ def _optimizer_available_models(provider: Mapping[str, Any]) -> list[str]:
     except urllib.error.URLError as exc:
         raise RuntimeError(f"Could not connect to the model-list endpoint: {exc.reason}") from exc
     except TimeoutError as exc:
-        raise RuntimeError("Timed out while retrieving the model list") from exc
+        raise RuntimeError(
+            f"Timed out while retrieving the model list from {_optimizer_log_url(url)} "
+            f"after {PROMPT_OPTIMIZER_MODEL_LIST_TIMEOUT_SECONDS:g} s"
+        ) from exc
 
     raw_models: Any
     if api_format == "ollama":
@@ -1173,6 +1297,7 @@ def _optimizer_http_json(
         bool(api_format == "ollama" and ollama_disable_thinking),
         _optimizer_log_media_summary(media_parts),
     )
+    _optimizer_probe_endpoint(url, PROMPT_OPTIMIZER_CONNECT_TIMEOUT_SECONDS)
     try:
         with urllib.request.urlopen(request, timeout=PROMPT_OPTIMIZER_TIMEOUT_SECONDS) as response:
             raw_response = response.read().decode("utf-8", errors="replace")
@@ -1261,6 +1386,20 @@ def _optimizer_http_json(
             _redact_optimizer_log_text(exc.reason, 500),
         )
         raise RuntimeError(f"Prompt optimization request failed: {exc.reason}") from exc
+    except TimeoutError as exc:
+        logging.error(
+            "[Easy H3 Prompt API %s] timeout format=%s model=%s url=%s limit=%ss",
+            request_id,
+            api_format,
+            model,
+            _optimizer_log_url(url),
+            PROMPT_OPTIMIZER_TIMEOUT_SECONDS,
+        )
+        raise RuntimeError(
+            f"Prompt optimization API at {_optimizer_log_url(url)} timed out: no data arrived "
+            f"within {PROMPT_OPTIMIZER_TIMEOUT_SECONDS:g} s. The model may still be loading, or the "
+            f"server stopped responding; raise FEIHOU_EASY_H3_API_TIMEOUT to allow a slower reply."
+        ) from exc
     if api_format == "gemini":
         candidates = data.get("candidates") if isinstance(data, dict) else None
         if not isinstance(candidates, list) or not candidates:
